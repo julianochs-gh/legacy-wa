@@ -7,6 +7,7 @@ import android.content.Intent;
 public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
-        context.startService(new Intent(context, EngineService.class));
+        Settings.schedule(context);
+        if (Settings.realtime(context)) context.startService(new Intent(context, EngineService.class));
     }
 }

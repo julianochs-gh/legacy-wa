@@ -58,7 +58,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        startService(new Intent(this, EngineService.class));
+        Settings.schedule(this);
         buildUi();
     }
 
@@ -175,6 +175,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        EngineService.uiVisible(this, true);
         active = true;
         poller = new Thread(new Runnable() {
             public void run() {
@@ -188,6 +189,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         active = false;
         if (poller != null) poller.interrupt();
+        EngineService.uiVisible(this, false);
         super.onPause();
     }
 
@@ -393,6 +395,7 @@ public class MainActivity extends Activity {
         MenuItem nc = menu.add(0, 4, 0, "Neuer Chat");
         nc.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM | MenuItem.SHOW_AS_ACTION_WITH_TEXT);
         menu.add(0, 5, 0, "Kontakte aktualisieren");
+        menu.add(0, 6, 0, "Aktualisierung & Akku…");
         menu.add(0, 1, 0, "Log anzeigen");
         menu.add(0, 2, 0, "Engine neu starten");
         menu.add(0, 3, 0, "Abmelden");
@@ -411,6 +414,9 @@ public class MainActivity extends Activity {
             case 5:
                 ContactsActivity.refresh(this, null);
                 return true;
+            case 6:
+                chooseInterval();
+                return true;
             case 2:
                 restartEngine();
                 return true;
@@ -427,6 +433,31 @@ public class MainActivity extends Activity {
                 return true;
         }
         return super.onOptionsItemSelected(item);
+    }
+
+    private void chooseInterval() {
+        int current = Settings.interval(this);
+        int checked = 0;
+        for (int i = 0; i < Settings.INTERVALS.length; i++) if (Settings.INTERVALS[i] == current) checked = i;
+        new AlertDialog.Builder(this)
+                .setTitle("Nach neuen Nachrichten suchen")
+                .setSingleChoiceItems(Settings.LABELS, checked, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        int minutes = Settings.INTERVALS[which];
+                        Settings.setInterval(MainActivity.this, minutes);
+                        d.dismiss();
+                        String hint = minutes == 0
+                                ? "Echtzeit: Nachrichten kommen sofort, der Akku hält aber deutlich kürzer."
+                                : minutes < 0
+                                ? "Neue Nachrichten siehst du nur, wenn du die App öffnest. Keine Benachrichtigungen im Hintergrund."
+                                : "Das Handy schläft und prüft " + Settings.label(minutes).toLowerCase()
+                                        + " kurz auf neue Nachrichten. Benachrichtigungen kommen entsprechend verzögert.";
+                        Toast.makeText(MainActivity.this, hint, Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton("Abbrechen", null)
+                .show();
+        Toast.makeText(this, "Letzte Hintergrund-Aktualisierung: " + Settings.lastSyncText(this), Toast.LENGTH_SHORT).show();
     }
 
     private void showLog() {

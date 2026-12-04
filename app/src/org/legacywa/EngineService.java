@@ -26,17 +26,49 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
-/** Extracts, starts and supervises the Go engine; shows message notifications. */
+/**
+ * Extracts, starts and supervises the Go engine; shows message notifications.
+ *
+ * The engine only runs while it is needed: always in real-time mode, while the
+ * app is on screen, and for a short sync window when the alarm fires. In
+ * between, nothing runs and the phone can sleep.
+ */
 public class EngineService extends Service {
     public static final String ACTION_RESTART = "org.legacywa.RESTART";
+    public static final String ACTION_SYNC = "org.legacywa.SYNC";
     private static final int EXIT_RESTART = 3;
+    private static final long SYNC_MAX_MS = 120000;
+    private static final long UI_GRACE_MS = 45000;
+
+    // ---- visibility of the app's screens
+    private static int visible;
+    private static long graceUntil;
+
+    /** Activities call this from onResume (true) and onPause (false). */
+    public static void uiVisible(Context c, boolean on) {
+        synchronized (EngineService.class) {
+            visible = Math.max(0, visible + (on ? 1 : -1));
+            if (!on) graceUntil = System.currentTimeMillis() + UI_GRACE_MS;
+        }
+        if (on) c.startService(new Intent(c, EngineService.class));
+    }
+
+    private static synchronized boolean uiWanted() {
+        return visible > 0 || System.currentTimeMillis() < graceUntil;
+    }
 
     private volatile boolean stopped;
+    private volatile boolean stopping;
     private volatile Process proc;
     private volatile int quickCrashes;
+    private volatile long syncUntil;
+    private volatile long syncedAt;
     private Thread runner;
     private Thread notifier;
+    private Thread monitor;
     private PowerManager.WakeLock wakeLock;
+    private boolean foreground;
+    private volatile int lastStartId;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -46,25 +78,32 @@ public class EngineService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        startForeground(1, buildNotification("LegacyWA", "Läuft im Hintergrund", new Intent(this, MainActivity.class), false));
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LegacyWA");
-            wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
-        } catch (Exception ignored) {
-        }
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LegacyWA");
+        wakeLock.setReferenceCounted(false);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_RESTART.equals(intent.getAction())) {
+        lastStartId = startId;
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_RESTART.equals(action)) {
             quickCrashes = 0;
             Api.engineError = null;
             Process p = proc;
             if (p != null) p.destroy();
         }
+        if (ACTION_SYNC.equals(action)) {
+            if (Settings.online(this)) {
+                syncedAt = 0;
+                syncUntil = System.currentTimeMillis() + SYNC_MAX_MS;
+                wakeLock.acquire(SYNC_MAX_MS + 30000);
+            }
+            AlarmReceiver.release();
+        }
+        applyMode();
         synchronized (this) {
+            stopped = false;
             if (runner == null || !runner.isAlive()) {
                 runner = new Thread(new Runnable() {
                     public void run() {
@@ -81,8 +120,38 @@ public class EngineService extends Service {
                 }, "notifier");
                 notifier.start();
             }
+            if (monitor == null || !monitor.isAlive()) {
+                monitor = new Thread(new Runnable() {
+                    public void run() {
+                        monitorLoop();
+                    }
+                }, "monitor");
+                monitor.start();
+            }
         }
-        return START_STICKY;
+        return Settings.realtime(this) ? START_STICKY : START_NOT_STICKY;
+    }
+
+    /** Real-time mode keeps a notification and a wake lock; the other modes don't. */
+    private void applyMode() {
+        if (Settings.realtime(this)) {
+            if (!foreground) {
+                startForeground(1, buildNotification("LegacyWA", "Echtzeit-Modus aktiv (hoher Akkuverbrauch)",
+                        new Intent(this, MainActivity.class), false));
+                foreground = true;
+            }
+            wakeLock.acquire();
+        } else {
+            if (foreground) {
+                stopForeground(true);
+                foreground = false;
+            }
+            if (syncUntil == 0 && wakeLock.isHeld()) wakeLock.release();
+        }
+    }
+
+    private boolean wanted() {
+        return Settings.realtime(this) || uiWanted() || (syncUntil > 0 && System.currentTimeMillis() < syncUntil);
     }
 
     @Override
@@ -90,23 +159,70 @@ public class EngineService extends Service {
         stopped = true;
         Process p = proc;
         if (p != null) p.destroy();
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
     }
 
-    // ------------------------------------------------------------ engine
+    // ------------------------------------------------------------ lifecycle
+
+    private void monitorLoop() {
+        while (!stopped) {
+            sleep(2000);
+            if (syncUntil > 0 && (System.currentTimeMillis() > syncUntil || syncFinished())) {
+                syncUntil = 0;
+                Settings.setLastSync(this, System.currentTimeMillis());
+                if (!Settings.realtime(this) && wakeLock.isHeld()) wakeLock.release();
+            }
+            if (!wanted()) {
+                if (proc != null) {
+                    shutdownEngine();
+                } else if ((runner == null || !runner.isAlive()) && stopSelfResult(lastStartId)) {
+                    // only stops if no new start request arrived in the meantime
+                    stopped = true;
+                    if (wakeLock.isHeld()) wakeLock.release();
+                }
+            }
+        }
+    }
+
+    /** True once the engine reports that all missed messages were delivered. */
+    private boolean syncFinished() {
+        if (!Api.ready()) return false;
+        try {
+            JSONObject st = new JSONObject(Api.get("/status", 5000));
+            if (!st.optBoolean("loggedIn")) return "qr".equals(st.optString("state")) || "error".equals(st.optString("state"));
+            if (!st.optBoolean("synced")) return false;
+            if (syncedAt == 0) syncedAt = System.currentTimeMillis();
+            return System.currentTimeMillis() - syncedAt > 5000; // give notifications time to appear
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void shutdownEngine() {
+        Process p = proc;
+        if (p == null) return;
+        stopping = true;
+        try {
+            Api.post("/shutdown", new JSONObject());
+        } catch (Exception ignored) {
+        }
+        for (int i = 0; i < 30 && proc == p; i++) sleep(100);
+        if (proc == p) p.destroy();
+    }
 
     private void superviseLoop() {
-        while (!stopped) {
+        while (!stopped && wanted()) {
             long started = System.currentTimeMillis();
             int code = -1;
+            stopping = false;
             try {
                 code = runEngine();
             } catch (Throwable t) {
                 Api.engineError = "Engine konnte nicht gestartet werden:\n" + t;
             }
             Api.port = 0;
-            if (stopped) break;
+            if (stopped || stopping) continue;
             if (code == EXIT_RESTART) {
                 quickCrashes = 0;
                 continue;
@@ -185,7 +301,7 @@ public class EngineService extends Service {
         int code = p.waitFor();
         proc = null;
         Api.port = 0;
-        if (code != EXIT_RESTART && !stopped) {
+        if (code != EXIT_RESTART && !stopped && !stopping) {
             StringBuilder sb = new StringBuilder();
             sb.append("Engine beendet (Code ").append(code).append("). Kernel: ")
               .append(System.getProperty("os.version")).append("\n\n");

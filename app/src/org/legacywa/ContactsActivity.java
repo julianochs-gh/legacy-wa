@@ -83,6 +83,18 @@ public class ContactsActivity extends Activity {
         load();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        EngineService.uiVisible(this, true);
+    }
+
+    @Override
+    protected void onPause() {
+        EngineService.uiVisible(this, false);
+        super.onPause();
+    }
+
     private void load() {
         new Thread(new Runnable() {
             public void run() {

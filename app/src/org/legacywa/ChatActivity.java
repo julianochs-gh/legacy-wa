@@ -127,6 +127,7 @@ public class ChatActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        EngineService.uiVisible(this, true);
         Api.activeChat = jid;
         EngineService.cancelChatNotification(this, jid);
         active = true;
@@ -143,6 +144,7 @@ public class ChatActivity extends Activity {
         active = false;
         if (jid.equals(Api.activeChat)) Api.activeChat = null;
         if (poller != null) poller.interrupt();
+        EngineService.uiVisible(this, false);
         super.onPause();
     }
 

@@ -114,6 +114,8 @@ type App struct {
 
 	names  chan string
 	queued sync.Map
+
+	synced atomic.Bool // offline messages delivered after the last connect
 }
 
 func (a *App) client() *whatsmeow.Client {
@@ -340,10 +342,23 @@ func (a *App) connect() {
 func (a *App) onEvent(evt interface{}) {
 	switch v := evt.(type) {
 	case *events.Connected:
+		a.synced.Store(false)
 		a.setState("connected", "")
+		go func() { // fallback if the server sends no OfflineSyncCompleted
+			time.Sleep(25 * time.Second)
+			if c := a.client(); c != nil && c.IsConnected() {
+				a.synced.Store(true)
+			}
+		}()
 		a.scheduleNameRefresh()
 	case *events.Contact, *events.PushName, *events.AppStateSyncComplete, *events.BusinessName:
 		a.scheduleNameRefresh()
+	case *events.OfflineSyncCompleted:
+		go func() { // let the message handlers finish storing
+			time.Sleep(2 * time.Second)
+			a.synced.Store(true)
+			a.hub.Publish(Event{Type: "status"})
+		}()
 	case *events.PairSuccess:
 		a.setState("connecting", "Gekoppelt, synchronisiere…")
 	case *events.Disconnected:
@@ -635,6 +650,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/read", a.hRead)
 	mux.HandleFunc("/events", a.hEvents)
 	mux.HandleFunc("/logout", a.hLogout)
+	mux.HandleFunc("/shutdown", a.hShutdown)
 	mux.HandleFunc("/thumb", a.hThumb)
 	mux.HandleFunc("/media", a.hMedia)
 	mux.HandleFunc("/sendmedia", a.hSendMedia)
@@ -679,6 +695,7 @@ func (a *App) hStatus(w http.ResponseWriter, r *http.Request) {
 		"hasQR":   a.qrCode != "",
 		"qrId":    strconv.Itoa(len(a.qrCode)) + ":" + tail(a.qrCode, 12),
 		"version": a.version,
+		"synced":  a.synced.Load(),
 	}
 	a.mu.Unlock()
 	if cli := a.client(); cli != nil && cli.Store.ID != nil {
@@ -963,4 +980,20 @@ func (a *App) hLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]bool{"ok": true})
 	go a.wipeAndRestart()
+}
+
+// POST /shutdown: disconnect cleanly and exit (battery saving between syncs).
+func (a *App) hShutdown(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]bool{"ok": true})
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		if cli := a.client(); cli != nil {
+			cli.Disconnect()
+		}
+		if a.db != nil {
+			a.db.Close()
+		}
+		fmt.Println("shutdown requested")
+		os.Exit(0)
+	}()
 }
